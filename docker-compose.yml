@@ -1,20 +1,30 @@
 services:
   well-repair:
     build: .
-    image: well-shapefile-repair:1.0.0
+    image: well-shapefile-repair:1.1.0
     container_name: well-shapefile-repair
     ports:
       - "8000:8000"
-    volumes:
-      repair_jobs:/data/jobs
     environment:
-      REPAIR_JOB_DIR: /data/jobs
+      REPAIR_PRIMARY_DIR: /data/jobs
+      REPAIR_STANDBY_DIR: /data/jobs-standby
+      REPAIR_JOB_TTL: "3600"
+    # 限容卷：tmpfs 的 size 即硬上限，写满即返回 ENOSPC，用于复现"主卷写满"。
+    # 生产部署把这两段换成 named volume 或 bind mount 到各自独立分区即可，代码无需改动。
+    volumes:
+      - type: tmpfs
+        target: /data/jobs
+        tmpfs:
+          size: 16777216   # 主卷限容 16 MiB
+      - type: tmpfs
+        target: /data/jobs-standby
+        tmpfs:
+          size: 67108864   # 备用卷限容 64 MiB
+    cap_add:
+      - SYS_PTRACE   # 允许容器内 strace 跟踪服务进程，确认 ENOSPC
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
-
-volumes:
-  repair_jobs:

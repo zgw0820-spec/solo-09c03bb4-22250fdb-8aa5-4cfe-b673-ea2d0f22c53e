@@ -34,6 +34,20 @@
   .fileline { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #eaeef2; font-size:13px; }
   .fileline:last-child { border-bottom:0; }
   a.dl { display:inline-block; margin-top:14px; background:var(--green); color:#fff; padding:9px 20px; border-radius:6px; text-decoration:none; font-size:14px; }
+  .volgrid { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .vol { border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  .vol.active { border-color:var(--blue); box-shadow:0 0 0 2px #ddf0ff; }
+  .vol h3 { margin:0 0 8px; font-size:14px; }
+  .vol .meta { font-size:12px; color:var(--gray); margin:2px 0; }
+  .vol button { margin-top:10px; background:#fff; border:1px solid var(--blue); color:var(--blue); padding:6px 14px; border-radius:6px; cursor:pointer; font-size:13px; }
+  .vol button:disabled { border-color:var(--line); color:var(--gray); cursor:not-allowed; }
+  .bar { height:6px; background:#eaeef2; border-radius:3px; margin-top:8px; overflow:hidden; }
+  .bar i { display:block; height:100%; background:var(--blue); }
+  .bar i.hot { background:var(--red); }
+  .notice { border-left:4px solid #9a6700; background:#fff8c5; padding:12px 14px; border-radius:6px; font-size:14px; margin-bottom:12px; }
+  .volmsg { margin-top:12px; font-size:13px; }
+  .volmsg.err { color:var(--red); }
+  .volmsg.ok { color:var(--green); }
 </style>
 </head>
 <body>
@@ -42,6 +56,13 @@
   <p>上传 Point Shapefile 三件套（<code>.shp</code> / <code>.shx</code> / <code>.dbf</code>），按索引逐条核对记录号、形状类型与长度；坏点以 Null Shape 占原位，属性行与删除标记原样保留。</p>
 </header>
 <main>
+  <section class="card" id="volCard">
+    <h2>存储卷（值班切换，进程不重启）</h2>
+    <div class="volgrid" id="vols"><p class="muted">正在读取卷状态…</p></div>
+    <div class="volmsg" id="volmsg"></div>
+    <p class="muted" style="margin-top:10px">主卷将满时可切到备用卷，腾出空间后可切回；切换后新作业的工作文件与成品都落在所选卷。目标卷不可写时会说明原因并保持当前卷。</p>
+  </section>
+
   <section class="card">
     <h2>1. 选择文件</h2>
     <div class="drop" id="drop">
@@ -70,6 +91,60 @@
 <script>
 const picked = { shp:null, shx:null, dbf:null };
 const $ = id => document.getElementById(id);
+
+function fmtMB(n) { return (n / 1048576).toFixed(1) + ' MiB'; }
+
+async function loadVolumes(msg) {
+  try {
+    const resp = await fetch('/api/volumes');
+    const data = await resp.json();
+    $('vols').innerHTML = data.volumes.map(v => {
+      const usedPct = v.ok && v.total_bytes ? Math.round((1 - v.free_bytes / v.total_bytes) * 100) : null;
+      const bar = usedPct === null ? '' :
+        `<div class="bar"><i class="${usedPct >= 85 ? 'hot' : ''}" style="width:${usedPct}%"></i></div>`;
+      const space = v.ok ? `剩余 ${fmtMB(v.free_bytes)} / 共 ${fmtMB(v.total_bytes)}（已用 ${usedPct}%）`
+                         : `容量未知：${v.error}`;
+      const state = v.active ? '<span class="pill ok">当前卷</span>'
+                    : (v.writable ? '<span class="pill warn">备用</span>' : '<span class="pill bad">不可写</span>');
+      const why = v.writable ? '' : `<div class="meta reason">${v.writable_reason}</div>`;
+      return `<div class="vol ${v.active ? 'active' : ''}">
+        <h3>${v.label}（${v.name}） ${state}</h3>
+        <div class="meta"><code>${v.root}</code></div>
+        <div class="meta">${space}</div>${bar}${why}
+        <button data-vol="${v.name}" ${v.active ? 'disabled' : ''}>切换到此卷</button>
+      </div>`;
+    }).join('');
+    for (const btn of $('vols').querySelectorAll('button[data-vol]')) {
+      btn.addEventListener('click', () => switchVolume(btn.dataset.vol));
+    }
+    if (msg) { $('volmsg').className = 'volmsg ' + (msg.ok ? 'ok' : 'err'); $('volmsg').textContent = msg.text; }
+  } catch (err) {
+    $('vols').innerHTML = `<p class="reason">卷状态读取失败：${err}</p>`;
+  }
+}
+
+async function switchVolume(target) {
+  $('volmsg').className = 'volmsg'; $('volmsg').textContent = '正在切换…';
+  try {
+    const resp = await fetch('/api/volumes/switch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target }),
+    });
+    const data = await resp.json();
+    if (data.ok) {
+      const cur = data.volumes.find(v => v.active);
+      await loadVolumes({ ok: true, text: `已切换到 ${cur.label}（${cur.name}），新作业将落在该卷。` });
+    } else {
+      await loadVolumes({ ok: false, text: '切换失败：' + data.reason });
+    }
+  } catch (err) {
+    $('volmsg').className = 'volmsg err';
+    $('volmsg').textContent = '切换请求失败：' + err;
+  }
+}
+
+loadVolumes();
+setInterval(loadVolumes, 15000);
 
 function refresh() {
   $('filelist').innerHTML = ['shp','shx','dbf'].map(ext => {
@@ -115,6 +190,7 @@ $('go').addEventListener('click', async () => {
     const resp = await fetch('/api/repair', { method:'POST', body: fd });
     const data = await resp.json();
     render(data, resp.ok);
+    loadVolumes();
   } catch (err) {
     $('status').textContent = '请求失败：' + err;
   } finally {
@@ -133,12 +209,20 @@ function render(data, ok) {
     return;
   }
   if (!ok) {
-    $('summary').innerHTML = `<div class="reject"><b>请求错误：</b>${JSON.stringify(data.detail || data)}</div>`;
+    const why = data.reason || JSON.stringify(data.detail || data);
+    const volErrs = (data.volume_errors || []).map(e => `<li>${e}</li>`).join('');
+    $('summary').innerHTML = `<span class="pill bad">作业失败</span>
+      <div class="reject" style="margin-top:10px"><b>原因：</b>${why}${volErrs ? `<ul style="margin:8px 0 0">${volErrs}</ul>` : ''}</div>`;
+    $('issues').innerHTML = '';
+    $('download').innerHTML = '';
     return;
   }
   const n = data.issues.length;
-  $('summary').innerHTML = `
-    <p><span class="pill ok">修复完成并通过重读自检</span></p>
+  const fb = data.fallback
+    ? `<div class="notice">⚠ ${data.fallback.from_label}写入失败（${data.fallback.reason}），本次修复已自动改到${data.fallback.to_label}完成并打包，ZIP 完整，无需重新上传。</div>`
+    : '';
+  $('summary').innerHTML = `${fb}
+    <p><span class="pill ok">修复完成并通过重读自检</span> <span class="muted">成品存放于${data.volume_label}（${data.volume}）</span></p>
     <table>
       <tr><th>索引记录总数</th><td>${data.record_count}</td></tr>
       <tr><th>无法恢复、已用 Null Shape 占位</th><td class="${n ? 'reason' : ''}">${n} 条</td></tr>
