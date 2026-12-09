@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雨水井点图层修复</title>
+<style>
+  :root { --blue:#1f6feb; --red:#cf222e; --green:#1a7f37; --gray:#57606a; --line:#d0d7de; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; background:#f6f8fa; color:#1f2328; }
+  header { background:#0d2b52; color:#fff; padding:18px 28px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:6px 0 0; font-size:13px; opacity:.8; }
+  main { max-width:960px; margin:24px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:22px; margin-bottom:20px; }
+  .card h2 { margin:0 0 14px; font-size:16px; }
+  .drop { border:2px dashed var(--line); border-radius:10px; padding:26px; text-align:center; color:var(--gray); }
+  .drop.have { border-color:var(--blue); background:#f0f6ff; color:#1f2328; }
+  input[type=file] { display:none; }
+  label.pick { display:inline-block; margin-top:10px; background:var(--blue); color:#fff; padding:8px 18px; border-radius:6px; cursor:pointer; font-size:14px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:8px; }
+  th,td { border:1px solid var(--line); padding:8px 10px; text-align:left; }
+  th { background:#f6f8fa; }
+  .pill { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; font-weight:600; }
+  .pill.ok { background:#dafbe1; color:var(--green); }
+  .pill.bad { background:#ffebe9; color:var(--red); }
+  .pill.warn { background:#fff8c5; color:#9a6700; }
+  button.primary { background:var(--blue); color:#fff; border:0; padding:10px 26px; border-radius:6px; font-size:15px; cursor:pointer; }
+  button.primary:disabled { background:#8c949c; cursor:not-allowed; }
+  .muted { color:var(--gray); font-size:12px; }
+  .reject { border-left:4px solid var(--red); background:#ffebe9; padding:12px 14px; border-radius:6px; font-size:14px; }
+  .reason { color:var(--red); }
+  code { background:#eff1f3; padding:1px 6px; border-radius:4px; }
+  .fileline { display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid #eaeef2; font-size:13px; }
+  .fileline:last-child { border-bottom:0; }
+  a.dl { display:inline-block; margin-top:14px; background:var(--green); color:#fff; padding:9px 20px; border-radius:6px; text-decoration:none; font-size:14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>雨水井点图层修复工具</h1>
+  <p>上传 Point Shapefile 三件套（<code>.shp</code> / <code>.shx</code> / <code>.dbf</code>），按索引逐条核对记录号、形状类型与长度；坏点以 Null Shape 占原位，属性行与删除标记原样保留。</p>
+</header>
+<main>
+  <section class="card">
+    <h2>1. 选择文件</h2>
+    <div class="drop" id="drop">
+      <div id="droptxt">点击选择或拖入 <b>.shp / .shx / .dbf</b> 三个文件（缺一不可）</div>
+      <label class="pick" for="files">选择三件套</label>
+      <input id="files" type="file" multiple accept=".shp,.shx,.dbf">
+    </div>
+    <div id="filelist" style="margin-top:12px"></div>
+    <p class="muted" style="margin-top:12px">处理在服务端分块流式进行，内存占用不随记录数增长；作业结果保留 1 小时。</p>
+  </section>
+
+  <section class="card">
+    <h2>2. 执行修复</h2>
+    <button class="primary" id="go" disabled>开始修复</button>
+    <span id="status" class="muted" style="margin-left:12px"></span>
+  </section>
+
+  <section class="card" id="resultCard" style="display:none">
+    <h2>3. 修复结果</h2>
+    <div id="summary"></div>
+    <div id="issues"></div>
+    <div id="download"></div>
+  </section>
+</main>
+
+<script>
+const picked = { shp:null, shx:null, dbf:null };
+const $ = id => document.getElementById(id);
+
+function refresh() {
+  $('filelist').innerHTML = ['shp','shx','dbf'].map(ext => {
+    const f = picked[ext];
+    return `<div class="fileline"><span><b>.${ext}</b>：${f ? f.name : '未选择'}</span>` +
+           `<span class="muted">${f ? (f.size/1024).toFixed(1)+' KiB' : ''}</span></div>`;
+  }).join('');
+  const ready = picked.shp && picked.shx && picked.dbf;
+  $('go').disabled = !ready;
+  $('drop').classList.toggle('have', ready);
+}
+
+$('files').addEventListener('change', e => {
+  for (const f of e.target.files) {
+    const ext = f.name.split('.').pop().toLowerCase();
+    if (ext in picked) picked[ext] = f;
+  }
+  refresh();
+});
+
+['dragover','dragleave','drop'].forEach(evt =>
+  $('drop').addEventListener(evt, e => {
+    e.preventDefault();
+    if (evt === 'drop' && e.dataTransfer) {
+      for (const f of e.dataTransfer.files) {
+        const ext = f.name.split('.').pop().toLowerCase();
+        if (ext in picked) picked[ext] = f;
+      }
+      refresh();
+    }
+  })
+);
+
+$('go').addEventListener('click', async () => {
+  $('go').disabled = true;
+  $('status').textContent = '正在上传并逐条修复…';
+  $('resultCard').style.display = 'none';
+  const fd = new FormData();
+  fd.append('shp', picked.shp);
+  fd.append('shx', picked.shx);
+  fd.append('dbf', picked.dbf);
+  try {
+    const resp = await fetch('/api/repair', { method:'POST', body: fd });
+    const data = await resp.json();
+    render(data, resp.ok);
+  } catch (err) {
+    $('status').textContent = '请求失败：' + err;
+  } finally {
+    $('go').disabled = false;
+    $('status').textContent = '';
+  }
+});
+
+function render(data, ok) {
+  $('resultCard').style.display = 'block';
+  if (!ok && data.rejected) {
+    $('summary').innerHTML = `<span class="pill bad">拒绝导出</span>
+      <div class="reject" style="margin-top:10px"><b>原因：</b>${data.reason}</div>`;
+    $('issues').innerHTML = '';
+    $('download').innerHTML = '';
+    return;
+  }
+  if (!ok) {
+    $('summary').innerHTML = `<div class="reject"><b>请求错误：</b>${JSON.stringify(data.detail || data)}</div>`;
+    return;
+  }
+  const n = data.issues.length;
+  $('summary').innerHTML = `
+    <p><span class="pill ok">修复完成并通过重读自检</span></p>
+    <table>
+      <tr><th>索引记录总数</th><td>${data.record_count}</td></tr>
+      <tr><th>无法恢复、已用 Null Shape 占位</th><td class="${n ? 'reason' : ''}">${n} 条</td></tr>
+      <tr><th>输出 .shp / .shx / .dbf</th><td>${data.files.shp_bytes} / ${data.files.shx_bytes} / ${data.files.dbf_bytes} 字节</td></tr>
+      <tr><th>ZIP 大小</th><td>${data.files.zip_bytes} 字节</td></tr>
+    </table>`;
+  if (n) {
+    $('issues').innerHTML = `<h2 style="margin-top:18px">不能恢复的原记录号及原因</h2>
+      <table><thead><tr><th style="width:120px">原记录号</th><th>原因</th></tr></thead><tbody>` +
+      data.issues.map(it => `<tr><td><b>${it.record_number}</b></td><td class="reason">${it.reason}</td></tr>`).join('') +
+      `</tbody></table>`;
+  } else {
+    $('issues').innerHTML = `<p style="margin-top:14px"><span class="pill ok">全部记录完好</span> <span class="muted">无需占位，仍重新生成索引并核对偏移。</span></p>`;
+  }
+  $('download').innerHTML = `<a class="dl" href="${data.download_url}">下载修复后三件套 ZIP（${data.base}.zip）</a>`;
+}
+</script>
+</body>
+</html>
